@@ -1,81 +1,91 @@
-# ASCON-Short — Chiffrement léger authentifié pour IoT contraint
+# ASCON-128 en C et ASCON-Short : chiffrement léger authentifié pour IoT contraint
 
-Prototype de recherche réalisé dans le cadre d'un projet de fin d'études (Ingénieur Cybersécurité, 2025). Implémentation en C d'une variante à rounds réduits d'ASCON-128 (AEAD, finaliste puis standard NIST de cryptographie légère), avec intégration sur un transport inspiré de CoAP, pensée pour des objets connectés à ressources limitées (ARM, embarqué).
+Projet de fin d'études (Ingénieur Cybersécurité, 2025). Le dépôt contient deux choses distinctes :
 
-## Ce que fait ce projet
-
-- **Chiffrement authentifié (AEAD)** basé sur la permutation ASCON, avec 3 variantes de rounds :
-  - `standard` (12/6/12 rounds) — conforme aux paramètres officiels ASCON-128
-  - `balanced` (10/5/10 rounds) — compromis sécurité/performance
-  - `ultra-short` (8/4/8 rounds) — orienté très faible latence, au prix d'une marge de sécurité réduite
-- **Anti-rejeu** par cache de nonces et compteur de messages intégré au tag
-- **Rekeying automatique** après un nombre configurable de blocs chiffrés
-- **Démonstration de masquage** (contre-mesure de principe face aux attaques par canaux auxiliaires — voir limites ci-dessous)
-- **Transport inspiré de CoAP** : client/serveur UDP sur le port 5683
-- **Suite de tests empiriques** : effet avalanche (diffusion/confusion) sur 256 essais par variante, mesuré par distance de Hamming
-
-## Résultats mesurés
-
-| Variante | Latence/message | Empreinte mémoire |
+| Fichier | Ce que c'est | Statut |
 |---|---|---|
-| standard/balanced/ultra-short | < 0,15 ms | 8,2 Ko |
+| `AsconOriginal.c/.h` | Implémentation d'**Ascon-128** (spécification v1.2, 12/6/12 tours, clé et nonce de 128 bits) | **Conforme**, vérifiée (voir ci-dessous) |
+| `AsconShort.c/.h` et le reste | **ASCON-Short** : variante expérimentale à tours réduits, avec masquage, anti-rejeu et rekeying, sur un transport inspiré de CoAP | **Prototype expérimental, non conforme à ASCON, non analysé** |
 
-Tests d'avalanche (message de 64 octets, 256 essais) :
-- Flip d'un bit du message : ~37 % des bits du ciphertext changent en moyenne
-- Flip d'un bit de la clé : ~62 % des bits du ciphertext changent en moyenne
+## Conformité d'`AsconOriginal.c`
 
-*(La diffusion inférieure à 50 % sur le flip de message s'explique par la structure de type flux/éponge : un bit modifié ne se propage qu'à partir de son bloc, pas rétroactivement sur les blocs précédents — comportement attendu de ce type de construction, pas une anomalie.)*
+- Il retrouve le KAT officiel de la soumission Ascon-128 à NIST LWC (Count = 1 : clé = nonce = `000102…0f`, AD et message vides, tag `E355159F292911F794CB1432A0103A8A`).
+- Il est comparé à une implémentation de référence indépendante, écrite directement d'après la spécification (`tests/ascon_ref.py`), sur **625 combinaisons** de longueurs d'AD et de message (0 à 24 octets), y compris tous les cas limites de bourrage. Aucune différence.
+- Le déchiffrement redonne le message et refuse un tag modifié sur ces 625 cas.
+- Les vecteurs 1 à 4 de `run_tests()` viennent de cette référence, pas du fichier officiel complet. Pour une vérification plus large, on peut rejouer le fichier KAT officiel de la soumission (`LWC_AEAD_KAT_128_128.txt`) : ce n'est pas encore fait.
 
-## Limites connues (assumées volontairement)
+Ce n'est **pas** l'Ascon-AEAD128 de NIST SP 800-232 : cet algorithme a un autre IV, un débit de 128 bits et d'autres conventions d'octets.
 
-Ce projet est un prototype pédagogique et de recherche, pas une bibliothèque de production. Points à ne pas survendre :
+```bash
+make test        # vecteurs de test, comparaison avec la référence Python, KAT officiel
+```
 
-- **Le masquage utilise une valeur constante** (`0xA5 + i`) plutôt qu'un aléa généré à chaque exécution. Cela démontre le *mécanisme* du masquage par partage de clé en deux parts, mais **ne constitue pas une protection réelle contre une attaque DPA/SPA**, qui nécessite un aléa frais à chaque exécution.
-- **`diversify_key` est un stub** : le commentaire mentionne du HMAC-SHA256 tronqué, mais l'implémentation actuelle fait une simple copie. Non finalisé.
-- **L'intégration "CoAP" est simplifiée** : transport UDP sur le port standard CoAP (5683) avec un octet marqueur de payload, mais sans parsing des options CoAP ni conformité complète à la RFC 7252.
-- Clés et nonces de démonstration codés en dur dans les exemples client/serveur (à ne jamais faire en production).
+Une correction notable, faite après relecture : une version antérieure de ce dépôt utilisait des constantes de tour qui n'étaient pas celles d'ASCON et n'ajoutait pas le bloc de bourrage quand la longueur du message ou des données associées est un multiple de 8 octets. Les sorties n'étaient donc pas celles d'Ascon-128, et les « vecteurs de test » de l'époque étaient générés par le même code. Ils ont été remplacés.
+
+## ASCON-Short (expérimental)
+
+Variante qui explore le compromis latence / marge de sécurité en réduisant le nombre de tours :
+
+- `standard` (12/6/12), `balanced` (10/5/10), `ultra-short` (8/4/8) ;
+- **anti-rejeu** par compteur de messages intégré au tag ;
+- **rekeying** automatique après un nombre configurable de blocs ;
+- **démonstration de masquage** (partage de clé en deux parts) ;
+- transport UDP sur le port 5683, inspiré de CoAP.
+
+**ASCON-Short n'est pas compatible avec Ascon-128**, même en mode `standard`. Différences connues avec la spécification : IV différent, constantes de tour différentes de celles d'`AsconOriginal.c`, permutation supplémentaire après les données associées, tours supplémentaires pour le premier bloc, compteur de rejeu mêlé au tag. Le mode masqué change aussi le chiffré obtenu (le masquage n'est pas transparent). Aucune analyse de sécurité n'a été faite sur ces variantes : les tours réduits sont une exploration, pas une recommandation.
+
+### Mesures
+
+Latence mesurée de moins de 0,15 ms par message, pour une empreinte mémoire d'environ 8,2 Ko (mesures du projet initial, non rejouées pour cette version du dépôt).
+
+Test d'avalanche sur ASCON-Short (`make test_avalanche`, message de 64 octets, 256 essais, 512 bits de sortie), mesuré sur les trois variantes :
+
+| Entrée modifiée | Bits du résultat qui changent en moyenne |
+|---|---|
+| un bit du message | environ 34 % (172 à 175 sur 512) |
+| un bit de la clé | environ 62 % (319 à 320 sur 512) |
+
+Les trois variantes donnent à peu près les mêmes pourcentages. Ce test seul ne permet donc pas de les distinguer ni de conclure sur la sécurité des tours réduits. La diffusion plus faible côté message s'explique par la construction éponge : un bit modifié ne se propage qu'à partir de son bloc, pas vers les blocs précédents.
+
+## Limites connues
+
+- Le masquage utilise une valeur dérivée de la clé et du nonce (`mask_generator`) et non un aléa frais : il montre le mécanisme, mais **ne protège pas contre une attaque DPA/SPA**.
+- `diversify_key` est un stub : le commentaire parle d'un HMAC-SHA256 tronqué, mais le code fait une simple copie.
+- L'intégration « CoAP » ne parse pas les options CoAP et n'est pas conforme à la RFC 7252.
+- Clés et nonces de démonstration codés en dur dans les exemples client/serveur.
+- Aucune garantie de temps constant au-delà de la comparaison du tag dans `ascon_decrypt`.
 
 ## Structure du dépôt
 
 ```
-AsconOriginal.c/.h     Implémentation ASCON-128 de référence (12/6/12 rounds, conforme au standard)
-AsconShort.c/.h        Variante à rounds réduits + masquage + rekeying + anti-rejeu
-AsconSelector.c/.h     Sélection dynamique de variante selon la longueur du message
+AsconOriginal.c/.h     Ascon-128 de référence + vecteurs de test
+AsconShort.c/.h        Variante expérimentale : tours réduits, masquage, rekeying, anti-rejeu
+AsconSelector.c/.h     Choix de variante selon la longueur du message
 client_coap_ascon.c    Client de démonstration (transport inspiré CoAP)
 server_coap_ascon.c    Serveur de démonstration
-AntiReplayClient.c/.h  Démonstration du mécanisme anti-rejeu (client)
+AntiReplayClient.c     Démonstration du mécanisme anti-rejeu (client)
 AntiReplayServer.c     Démonstration du mécanisme anti-rejeu (serveur)
-ascon_avalanche_test.c Suite de tests de diffusion/confusion (effet avalanche)
-debug_mask.c           Outil de debug pour visualiser l'effet du masquage
-debug_perm.c           Outil de debug pour visualiser la permutation round par round
-demo_rekey.c           Démonstration du rekeying automatique
-hex_utils.c/.h         Utilitaires de conversion hexadécimale
-Makefile               Compilation des cibles principales
+ascon_avalanche_test.c Test d'effet avalanche
+debug_mask.c, debug_perm.c, demo_rekey.c   Outils de debug et démonstrations
+hex_utils.c/.h         Conversions hexadécimales
+tests/ascon_ref.py     Référence Ascon-128 écrite d'après la spécification
+tests/test_cross.c     Génère les sorties C comparées à la référence
+Makefile               Cibles : all, test, clean
 ```
 
 ## Compilation
 
 ```bash
-# Tests unitaires intégrés (vecteurs de test, 4 variantes)
-gcc -O2 -Wall -DASCON_SHORT_MAIN -o test_ascon AsconShort.c hex_utils.c -lm
-./test_ascon
-
-# Test d'effet avalanche
-gcc -O2 -Wall -o test_avalanche ascon_avalanche_test.c AsconShort.c hex_utils.c -lm
-./test_avalanche
-
-# Client/serveur de démonstration
-make server_coap_ascon client_coap_ascon
+make               # compile tout (gcc, C99)
+make test          # conformité d'Ascon-128
+./test_ascon       # tests aller-retour d'ASCON-Short
+./test_avalanche   # effet avalanche
 ./server_coap_ascon &
 ./client_coap_ascon
 ```
 
-Testé sous Linux (gcc, -std=c99). Portage ARM réalisé via émulation QEMU dans le cadre du projet initial.
-
-## Contexte
-
-Projet réalisé en autonomie dans le cadre d'un projet de fin d'études en cybersécurité (2025), portant sur la sécurisation des communications pour objets connectés à ressources contraintes.
+Testé sous Linux (gcc). Un portage ARM a été fait sous QEMU lors du projet initial.
 
 ## Licence
 
-Usage académique et démonstratif. Ne pas utiliser tel quel en production sans audit cryptographique indépendant.
+Usage académique et démonstratif. À ne pas utiliser en production sans audit cryptographique indépendant.

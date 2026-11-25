@@ -1,0 +1,8 @@
+test_original
+test_cross
+test_ascon
+test_avalanche
+server_coap_ascon
+client_coap_ascon
+*.o
+*.csv

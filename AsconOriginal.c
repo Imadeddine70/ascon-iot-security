@@ -5,9 +5,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// --- Paramètres Ascon-AEAD128 (NIST SP 800-232) ---
-// In Python: bytes.fromhex("80400c0600000000")
-static const uint8_t IV_BYTES[] = {0x80, 0x40, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00};  // IV corrigé : 0x80 en octet de poids fort
+// --- Paramètres Ascon-128 (spécification v1.2, finaliste puis vainqueur CAESAR/NIST LWC) ---
+// Attention : ce n'est PAS l'Ascon-AEAD128 de NIST SP 800-232 (IV, débit et conventions d'octets différents).
+// IV = k || r || a || b = 0x80 || 0x40 || 0x0c || 0x06 || 32 bits à zéro
+static const uint8_t IV_BYTES[] = {0x80, 0x40, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00};
 static const size_t RATE = 8;                                    // r = 64 bits = 8 octets
 static const size_t TAG_SIZE = 16;                               // 128 bits
 
@@ -16,14 +17,10 @@ static const int INIT_ROUNDS = 12;
 static const int MID_ROUNDS = 6;
 static const int FINAL_ROUNDS = 12;
 
+// Constantes de tour d'Ascon : 0xf0, 0xe1, ..., 0x4b (12 tours). Une permutation à a tours
+// utilise les a dernières, d'où l'indice 12 - a + r.
 static const uint64_t ROUND_CONSTANTS[] = {
-    0x0f0e0d0c0b0a0908ULL, 0x0706050403020100ULL,
-    0x1716151413121110ULL, 0x1f1e1d1c1b1a1918ULL,
-    0x2726252423222120ULL, 0x2f2e2d2c2b2a2928ULL,
-    0x3736353433323130ULL, 0x3f3e3d3c3b3a3938ULL,
-    0x4746454443424140ULL,
-    0x4f4e4d4c4b4a4948ULL,  // constante corrigée
-    0x5756555453525150ULL, 0x5f5e5d5c5b5a5958ULL
+    0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b
 };
 
 // Rotation à droite
@@ -145,6 +142,12 @@ int ascon_encrypt(const uint8_t* key, const uint8_t* nonce,
             
             permutation(state, MID_ROUNDS);
         }
+        // Le standard impose toujours un bloc de bourrage : si la longueur est un
+        // multiple du débit, il faut absorber un bloc 0x80 00..00 supplémentaire.
+        if (ad_len % RATE == 0) {
+            state[0] ^= 0x8000000000000000ULL;
+            permutation(state, MID_ROUNDS);
+        }
     }
     
     // Séparation de domaine
@@ -173,10 +176,15 @@ int ascon_encrypt(const uint8_t* key, const uint8_t* nonce,
             state[0] ^= bytes_to_u64(plaintext + i);
             u64_to_bytes(state[0], ciphertext + i);
             
-            if (i + RATE < pt_len) { // Not the last block
-                permutation(state, MID_ROUNDS);
-            }
+            // Un bloc de bourrage suit toujours le dernier bloc complet : on permute donc ici aussi.
+            permutation(state, MID_ROUNDS);
         }
+    }
+
+    // Bourrage du dernier bloc : si pt_len est un multiple du débit (y compris 0),
+    // le dernier bloc est vide et reçoit 0x80 (le dernier bloc partiel a déjà été bourré ci-dessus).
+    if (pt_len % RATE == 0) {
+        state[0] ^= 0x8000000000000000ULL;
     }
 
     // 4. Finalisation
@@ -243,6 +251,12 @@ int ascon_decrypt(const uint8_t* key, const uint8_t* nonce,
             
             permutation(state, MID_ROUNDS);
         }
+        // Le standard impose toujours un bloc de bourrage : si la longueur est un
+        // multiple du débit, il faut absorber un bloc 0x80 00..00 supplémentaire.
+        if (ad_len % RATE == 0) {
+            state[0] ^= 0x8000000000000000ULL;
+            permutation(state, MID_ROUNDS);
+        }
     }
     
     // Séparation de domaine
@@ -279,10 +293,14 @@ int ascon_decrypt(const uint8_t* key, const uint8_t* nonce,
             // Update state with ciphertext
             state[0] = bytes_to_u64(ciphertext + i);
             
-            if (i + RATE < ct_len) { // Not the last block
-                permutation(state, MID_ROUNDS);
-            }
+            // Un bloc de bourrage suit toujours le dernier bloc complet : on permute donc ici aussi.
+            permutation(state, MID_ROUNDS);
         }
+    }
+
+    // Même règle de bourrage qu'au chiffrement
+    if (ct_len % RATE == 0) {
+        state[0] ^= 0x8000000000000000ULL;
     }
 
     // 4. Vérification du tag
@@ -443,7 +461,7 @@ int test_vector(int count, const char* key_hex, const char* nonce_hex,
 }
 
 // Run all test vectors
-void run_tests(void) {
+int run_tests(void) {
     typedef struct {
         int count;
         const char* key_hex;
@@ -454,13 +472,17 @@ void run_tests(void) {
         const char* expected_tag_hex;
     } test_vector_t;
     
+    // Vecteur 0 : KAT officiel de la soumission Ascon-128 à NIST LWC (Count = 1,
+    // clé = nonce = 000102..0f, AD et message vides).
+    // Vecteurs 1 à 4 : générés par l'implémentation de référence indépendante
+    // tests/ascon_ref.py (écrite d'après la spécification), avec des longueurs qui
+    // couvrent les cas limites de bourrage (blocs partiels, multiples de 8 octets, vide).
     test_vector_t vectors[] = {
-        // COUNT, KEY,                    NONCE,                        AD,                   PT,       CT,                                   TAG
-        {0,  "00000000000000000000000000000000", "01010101010101010101010101010101", "",                  "",       "",                                  "9b753f754c1ba3333ca1f0a0d53b8392"},
-        {1,  "01010101010101010101010101010101", "02020202020202020202020202020202", "00",                "0001",   "43cd",                               "36db7f67642b9eeb2d8db7c30dd1811f"},
-        {2,  "02020202020202020202020202020202", "03030303030303030303030303030303", "",                  "000102", "078f8a",                             "997b8c130b11e6c6bbe5aba61e7b2b3b"},
-        {3,  "03030303030303030303030303030303", "04040404040404040404040404040404", "000102",             "00010203","5a262ca6",                        "9ba889231b91d6b7a01b23b1da2c0702"},
-        {4,  "04040404040404040404040404040404", "05050505050505050505050505050505", "",                  "0001020304","2a4ad0675f",                    "166136107237c04c48138ff609c58974"},
+        {0, "000102030405060708090a0b0c0d0e0f", "000102030405060708090a0b0c0d0e0f", "", "", "", "e355159f292911f794cb1432a0103a8a"},
+        {1, "01010101010101010101010101010101", "02020202020202020202020202020202", "00", "0001", "05be", "6ed9439c62baca9264e63f2c2d38a633"},
+        {2, "03030303030303030303030303030303", "04040404040404040404040404040404", "0001020304050607", "08090a0b0c0d0e0f", "056a7cb9c3dbc386", "fe6a7d5a1bae8da9e376b4b0f6f12bb5"},
+        {3, "05050505050505050505050505050505", "06060606060606060606060606060606", "", "000102030405060708090a0b0c0d0e0f", "4ce9722fb57d9e407e409c85d79b5499", "956d2a3d22667699f1691694a9890c79"},
+        {4, "07070707070707070707070707070707", "08080808080808080808080808080808", "000102", "000102030405060708090a", "44c3bd7f1736752bd13a1c", "d78004a57aef49ff5cfe2e1d1b94d87f"},
     };
     
     int all_ok = 1;
@@ -472,13 +494,13 @@ void run_tests(void) {
         }
     }
     
-    printf("\n%s\n", all_ok ? "✅ Tous les tests KAT ont réussi." : "❌ Échec dans un ou plusieurs tests.");
+    printf("\n%s\n", all_ok ? "Tous les vecteurs de test ont réussi." : "ECHEC : au moins un vecteur de test est faux.");
+    return all_ok ? 0 : 1;
 }
 
 // Test vectors main function
 #ifdef ASCON_ORIGINAL_MAIN
 int main() {
-    run_tests();
-    return 0;
+    return run_tests();
 }
 #endif 

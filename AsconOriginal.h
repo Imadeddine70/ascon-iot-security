@@ -24,6 +24,6 @@ void hex_to_bytes(const char* hex, uint8_t* bytes);
 int test_vector(int count, const char* key_hex, const char* nonce_hex,
                 const char* ad_hex, const char* pt_hex,
                 const char* expected_ct_hex, const char* expected_tag_hex);
-void run_tests(void);
+int run_tests(void);
 
 #endif // ASCON_ORIGINAL_H 
